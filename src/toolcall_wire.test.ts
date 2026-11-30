@@ -457,3 +457,40 @@ describe('search system prompt injection', () => {
     expect(shouldInjectSearchPrompt(baseReq({}), false, false)).toBe(false);
   });
 });
+
+describe('tool-result policy frame', () => {
+  const toolResultTurn: WireToolCallRequest = {
+    model: 'gpt-6',
+    messages: [
+      { role: 'user', content: 'weather?' },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'get_weather', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c1', name: 'get_weather', content: '20C' },
+    ],
+  };
+
+  it('prepends the authoritative tool-result rule when no tools are declared', () => {
+    const dto = buildAnonRequestBodyWithTools(toolResultTurn, { prompt: 'p' });
+    expect(dto.forceUseSearch).toBe(false);
+    expect(dto.messages[0].author.role).toBe('system');
+    expect(dto.messages[0].content.parts.join('\n')).toContain('[TOOL RESULT - AUTHORITATIVE]');
+    expect(dto.messages).toHaveLength(4);
+    expect(dto.messages[3].author.role).toBe('tool');
+  });
+
+  it('does not prepend the rule when the caller opts into search=true', () => {
+    const dto = buildAnonRequestBodyWithTools(
+      { ...toolResultTurn, search: true },
+      { prompt: 'p' }
+    );
+    expect(dto.forceUseSearch).toBe(true);
+    expect(dto.messages.some((m: any) => m.content?.parts?.join?.('\n').includes('[TOOL RESULT - AUTHORITATIVE]'))).toBe(false);
+  });
+
+  it('uses the tool protocol frame instead when tools are declared', () => {
+    const dto = buildAnonRequestBodyWithTools(
+      { ...toolResultTurn, tools: [{ type: 'function', function: { name: 'get_weather' } }] },
+      { prompt: 'p' }
+    );
+    expect(dto.messages[0].content.parts[0]).toContain('[SYSTEM TOOL PROTOCOL');
+  });
+});

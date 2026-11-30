@@ -1724,7 +1724,14 @@ export function createApp(options?: AppOptions) {
     let selectedDeviceId = '';
     let selectedDeviceUseCount = 0;
     const maxDeviceUses = resolveMaxDeviceUses(c.env);
-    const searchEnabled = hasTools ? req.search === true : req.search !== false;
+    // A tool-result turn (last message is role:"tool") must be answered from
+    // the supplied result, not upstream web search — the rule #9 applied to
+    // the tools path. Without this, a client that omits `tools` on the final
+    // synthesis turn still got forceUseSearch=true, and the model replaced the
+    // tool result with fresh web data while returning 200.
+    const searchEnabled = hasTools
+      ? req.search === true
+      : req.search !== false && !mustAnswerFromToolResult(req);
     let searchPromptInjected = false;
     /** Set when the non-stream refusal retry swapped to a fresh device. */
     let deviceRotated = false;
