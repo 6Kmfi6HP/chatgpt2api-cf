@@ -369,6 +369,11 @@ flushing that held text as a `delta.content` frame. Tool-call detection withhold
 while it could still resolve into the tool-call convention; the turn-end drain guarantees a
 reply is never swallowed by that buffer.
 
+A tool call wrapped in a code fence is recognized in both modes, whether the fence is ` ```json `
+or a bare ` ``` ` (no language tag). A fence with any other tag (` ```python `, ` ```js `, …) is
+ordinary content and streams without being held. This keeps the streaming detector in lockstep
+with the non-stream parser, which has always accepted both fence forms.
+
 `tool_choice` handling:
 
 - `"none"` disables tool-calling entirely (no tool protocol is compiled into the request).
