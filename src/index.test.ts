@@ -1342,6 +1342,48 @@ describe('Tool calling (OpenAI tools API)', () => {
     expect(raw).toContain('finish_reason":"tool_calls"');
   });
 
+  // Guards [audit:stream-bare-fence-toolcall-flushed] at the HTTP surface: a
+  // bare-fenced tool call must stream as tool_calls just like the non-stream
+  // parser reads it, not leak the raw JSON as content.
+  it('streams a bare-fenced tool call as tool_calls without leaking the JSON', async () => {
+    const { app } = await import('./index');
+    const client = new MockUpstreamClient();
+    const toolReply = '{"tool_calls":[{"name":"get_weather","arguments":{"city":"Tokyo"}}]}';
+    client.conversationHandler = async () =>
+      createSseResponse([`data: ${JSON.stringify(mkAssistantEvent('```\n' + toolReply + '\n```'))}\n\n`]);
+    const dm = new DeviceManager();
+    const mockEnv = { CHATGPT_KV: new MockKVNamespace() } as unknown as Env;
+    const testApp = createApp({ client, deviceManager: dm });
+
+    const payload = {
+      model: 'auto',
+      stream: true,
+      messages: [{ role: 'user', content: 'weather in Tokyo?' }],
+      tools: [
+        {
+          type: 'function',
+          function: { name: 'get_weather', description: 'Get weather', parameters: { type: 'object', properties: {} } },
+        },
+      ],
+    };
+
+    const res = await testApp.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }, mockEnv);
+
+    expect(res.status).toBe(200);
+    const raw = await res.text();
+    // The fenced protocol JSON must NOT appear as streamed content.
+    expect(raw).not.toContain('"tool_calls":[{"name"');
+    expect(raw).not.toContain('```');
+    // A tool_calls delta frame must appear, with the parsed call.
+    expect(raw).toContain('tool_calls');
+    expect(raw).toContain('get_weather');
+    expect(raw).toContain('finish_reason":"tool_calls"');
+  });
+
   it('plain text replies keep finish_reason "stop" and content even with tools present', async () => {
     const { app } = await import('./index');
     const client = new MockUpstreamClient();

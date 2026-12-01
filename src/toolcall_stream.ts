@@ -29,6 +29,58 @@ export interface DetectorDecision {
   text?: string;
 }
 
+/**
+ * Classify an accumulated reply that opens with a backtick run.
+ *
+ * `tryParseToolCall` accepts a tool call wrapped in either a ```json fence or
+ * a bare ``` fence (the language tag is optional in its `extractJsonCandidate`
+ * regex), so the detector must hold both forms. Anything else that opens with
+ * a backtick — inline code, a ```` ```python ```` block, a ```` ```js ````
+ * block — is ordinary content and is flushed immediately.
+ *
+ * Returns:
+ *  - `candidate` — a fenced tool call in progress (or a bare fence whose first
+ *    content line starts with `{`); keep buffering until it resolves.
+ *  - `pending` — too little text to decide yet (a partial opener such as `` ` ``,
+ *    ```` ``` ````, ```` ```j ````); keep buffering.
+ *  - `reject` — provably not a tool-call fence; flush as content.
+ */
+function classifyBacktickOpener(trimmed: string): 'candidate' | 'pending' | 'reject' {
+  let i = 0;
+  while (i < trimmed.length && trimmed[i] === '`') i++;
+  if (i === 0) return 'reject';
+  // A run shorter than three backticks is a fence opener only while nothing
+  // else has terminated the run; otherwise it is inline code.
+  if (i < 3) return i === trimmed.length ? 'pending' : 'reject';
+  // Four or more backticks is not a form extractJsonCandidate recognises.
+  if (i > 3) return 'reject';
+
+  const rest = trimmed.slice(3);
+  if (rest === '') return 'pending';
+  // ```json ...```: a prefix of "json" is pending so a snapshot that splits
+  // the tag never flushes prematurely; the tag must end at whitespace.
+  if (rest.startsWith('json')) {
+    const after = rest.slice(4);
+    if (after === '') return 'pending';
+    return /^[ \t\r\n]/.test(after) ? 'candidate' : 'reject';
+  }
+  if ('json'.startsWith(rest)) return 'pending';
+
+  // Bare fence: everything between the backticks and the first newline must be
+  // horizontal whitespace. A non-whitespace opener line (```python, ```js, …)
+  // can never be a tool-call fence.
+  const nl = rest.indexOf('\n');
+  if (nl < 0) return /^[ \t\r]*$/.test(rest) ? 'pending' : 'reject';
+  if (!/^[ \t\r]*$/.test(rest.slice(0, nl))) return 'reject';
+  const body = rest.slice(nl + 1);
+  const firstLine = body
+    .split('\n')
+    .map((line) => line.trimStart())
+    .find((line) => line.trim() !== '');
+  if (firstLine === undefined) return 'pending';
+  return firstLine.startsWith('{') ? 'candidate' : 'reject';
+}
+
 export class ToolCallStreamDetector {
   private readonly maxBuffer: number;
   private flushed = false;
@@ -57,12 +109,17 @@ export class ToolCallStreamDetector {
       return { decision: 'buffer' };
     }
 
-    // Fast rejection: a plain reply never opens with { or a ```json fence.
-    // (The old TOOLCALL_OPENERS.includes(firstChar) check could never match
-    // its '```' element — firstChar is one char — so spelling out '{' plus
-    // the ```json prefix below preserves the exact original semantics.)
+    // Fast rejection: a plain reply never opens with { or a fenced tool call.
+    // The fence may be ```json (the documented form) or a bare ``` (which
+    // tryParseToolCall also accepts); a partial opener is held until it can be
+    // classified. Everything else is ordinary content.
     const firstChar = trimmed[0];
-    if (firstChar !== '{' && !trimmed.startsWith('```json')) {
+    if (firstChar === '`') {
+      if (classifyBacktickOpener(trimmed) === 'reject') {
+        this.flushed = true;
+        return { decision: 'flush', text: raw };
+      }
+    } else if (firstChar !== '{') {
       this.flushed = true;
       return { decision: 'flush', text: raw };
     }
