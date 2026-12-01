@@ -460,15 +460,20 @@ describe('Hono Application (src/index.ts)', () => {
       });
       expect(res.status).toBe(200);
       const msgs = mockClient.prepareCalls[0].anonBody.messages;
-      expect(msgs.length).toBe(3);
-      expect(msgs[0].author.role).toBe('user');
-      expect(msgs[1].author.role).toBe('assistant');
-      expect(msgs[1].content.parts[0]).toContain('tool_calls');
-      expect(msgs[2].author.role).toBe('tool');
-      expect(msgs[2].author.name).toBe('get_weather');
-      expect(msgs[2].content.parts[0]).toBe('{"temp_c":26}');
-      // No tool protocol frame or search prompt frame when answering a tool result.
-      expect(msgs[0].author.role).not.toBe('system');
+      // The authoritative tool-result rule is prepended so the upstream model
+      // answers from the supplied result instead of running its own web search
+      // (forceUseSearch:false alone is advisory; see #69).
+      expect(msgs.length).toBe(4);
+      expect(msgs[0].author.role).toBe('system');
+      expect(msgs[0].content.parts.join('\n')).toContain('[TOOL RESULT - AUTHORITATIVE]');
+      expect(msgs[1].author.role).toBe('user');
+      expect(msgs[2].author.role).toBe('assistant');
+      expect(msgs[2].content.parts[0]).toContain('tool_calls');
+      expect(msgs[3].author.role).toBe('tool');
+      expect(msgs[3].author.name).toBe('get_weather');
+      expect(msgs[3].content.parts[0]).toBe('{"temp_c":26}');
+      // The search policy prompt is not injected on a tool-result turn.
+      expect(msgs[0].content.parts.join('\n')).not.toContain('SEARCH');
     });
   });
 
@@ -1856,7 +1861,7 @@ describe('Tool results vs upstream web search', () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       }, env);
-    return { post, calls: () => calls };
+    return { post, calls: () => calls, client };
   }
 
   const searchedReply = () =>
@@ -1896,6 +1901,29 @@ describe('Tool results vs upstream web search', () => {
     const res = await t.post({ model: 'auto', stream: false, tools: [weatherTool], messages: [{ role: 'user', content: 'Thời tiết Hà Nội?' }] });
     await res.json();
     expect(t.calls()).toBe(1);
+  });
+
+  // Guards the no-tools gap: a tool-result turn must disable upstream search
+  // even when the caller omits `tools` on the final synthesis call, otherwise
+  // the model replaces the supplied result with fresh web data under a 200.
+  it('disables upstream web search for a tool-result turn without a tools array', async () => {
+    const t = setup(() => toolReply());
+    const res = await t.post({ model: 'auto', stream: false, messages: toolResultTurn });
+    const data: any = await res.json();
+    expect(res.status).toBe(200);
+    expect(data.choices[0].message.content).toBe(toolAnswer);
+    expect(t.client.prepareCalls[0].anonBody.forceUseSearch).toBe(false);
+    expect(res.headers.get('x-search-enabled')).toBe('false');
+  });
+
+  // Guards the opt-in: an explicit search=true must still enable search even
+  // on a tool-result turn, so the no-tools fix does not override the caller.
+  it('still enables upstream search for a tool-result turn when search=true', async () => {
+    const t = setup(() => toolReply());
+    const res = await t.post({ model: 'auto', stream: false, search: true, messages: toolResultTurn });
+    await res.json();
+    expect(t.client.prepareCalls[0].anonBody.forceUseSearch).toBe(true);
+    expect(res.headers.get('x-search-enabled')).toBe('true');
   });
 });
 

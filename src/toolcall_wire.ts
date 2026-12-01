@@ -201,6 +201,33 @@ function searchPolicyFrame(): UpstreamMessage {
 }
 
 /**
+ * Build the authoritative-tool-result system message for a turn that answers a
+ * supplied `role:"tool"` result without declaring `tools` (the final synthesis
+ * call in many agent loops).
+ *
+ * The tools path gets this rule from the compiled tool protocol frame, but a
+ * no-tools turn has no such frame: the upstream model then ran its own web
+ * search and replaced the caller's result with fresh web data under a 200 (see
+ * #69). `forceUseSearch:false` alone is advisory, so the rule must also be
+ * stated in the prompt, exactly as the tool protocol states it.
+ */
+function toolResultPolicyFrame(): UpstreamMessage {
+  return {
+    author: { role: 'system' },
+    content: {
+      content_type: 'text',
+      parts: [
+        [
+          '[TOOL RESULT - AUTHORITATIVE]',
+          'The latest message is a tool result supplied by the caller\'s tool engine. It is the authoritative, current answer for what it covers. Answer from it directly.',
+          'Do NOT run a web search on this turn. Never replace, verify, or update the tool result with your own knowledge or web data — not even for real-time data such as weather, prices, or news.',
+        ].join('\n'),
+      ],
+    },
+  };
+}
+
+/**
  * Build the full anonymous upstream DTO for a request that carries tools.
  *
  * - The conversation comes from req.messages via buildUpstreamMessages
@@ -258,8 +285,17 @@ export function buildAnonRequestBodyWithTools(
     opts.injectSearchPrompt !== undefined
       ? opts.injectSearchPrompt
       : shouldInjectSearchPrompt(req, false, dto.forceUseSearch === true);
+  // A tool-result turn answered without a tool protocol frame: state the
+  // authoritative-result rule in the prompt too, because `forceUseSearch:false`
+  // is only advisory upstream and the model otherwise ran its own search.
+  const answersToolResult =
+    rawMessages.length > 0 &&
+    rawMessages[rawMessages.length - 1]?.role === 'tool' &&
+    req.search !== true;
   if (hasToolProtocol) {
     messages = [toolProtocolFrame(tools, req.tool_choice, req.parallel_tool_calls), ...messages];
+  } else if (answersToolResult) {
+    messages = [toolResultPolicyFrame(), ...messages];
   } else if (useSearchPrompt) {
     messages = [searchPolicyFrame(), ...messages];
   }
