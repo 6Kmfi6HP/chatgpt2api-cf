@@ -1034,6 +1034,59 @@ describe('Hono Application (src/index.ts)', () => {
       expect(bodyText).toContain('data: [DONE]');
     });
 
+    // Guards [audit:max-tokens-tool-retry-storm]: a cap that cuts the tool-call
+    // carrier must end the turn, not spawn four more full upstream generations.
+    it('does not retry a streaming tool turn cut by max_tokens into a call carrier', async () => {
+      const tool = {
+        type: 'function',
+        function: {
+          name: 'write_file',
+          description: 'Write a file',
+          parameters: {
+            type: 'object',
+            properties: { path: { type: 'string' }, content: { type: 'string' } },
+            required: ['path', 'content'],
+          },
+        },
+      };
+      const carrier =
+        '{"tool_calls":[{"name":"write_file","arguments":{"path":"a.txt","content":"' +
+        'x'.repeat(400) +
+        '"}}]}';
+      let callCount = 0;
+      mockClient.conversationHandler = async () => {
+        callCount++;
+        return createSseResponse([
+          `data: ${JSON.stringify(mkAssistantEvent(carrier))}\n\n`,
+        ]);
+      };
+
+      const res = await app.request(
+        '/v1/chat/completions',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: 'auto',
+            stream: true,
+            search: false,
+            tool_choice: 'required',
+            max_tokens: 5,
+            tools: [tool],
+            messages: [{ role: 'user', content: 'write the file' }],
+          }),
+        },
+        mockEnv
+      );
+
+      expect(res.status).toBe(200);
+      const bodyText = await res.text();
+      // The cap, not the model, cut the reply: retrying re-applies the same cap.
+      expect(callCount).toBe(1);
+      expect(bodyText).toContain('"finish_reason":"length"');
+      expect(bodyText).toContain('data: [DONE]');
+    });
+
     it('streaming refusal retries are exhausted: the last refusal streams as-is', async () => {
       const tool = {
         type: 'function',
@@ -1561,6 +1614,62 @@ describe('Tool calling (OpenAI tools API)', () => {
     expect(callCount).toBeGreaterThan(1);
     expect(data.choices[0].finish_reason).toBe('tool_calls');
     expect(data.choices[0].message.tool_calls?.[0].function.name).toBe('get_weather');
+  });
+
+  // Guards [audit:max-tokens-tool-retry-storm]: the non-stream path must not
+  // replay a carrier the caller's own max_tokens cap already truncated.
+  it('does not retry a non-stream tool turn cut by max_tokens into a call carrier', async () => {
+    const client = new MockUpstreamClient();
+    const dm = new DeviceManager();
+    const mockEnv = { CHATGPT_KV: new MockKVNamespace() } as unknown as Env;
+    const testApp = createApp({ client, deviceManager: dm });
+
+    const carrier =
+      '{"tool_calls":[{"name":"write_file","arguments":{"path":"a.txt","content":"' +
+      'x'.repeat(400) +
+      '"}}]}';
+    let callCount = 0;
+    client.conversationHandler = async () => {
+      callCount++;
+      return createSseResponse([
+        `data: ${JSON.stringify(mkAssistantEvent(carrier))}\n\n`,
+      ]);
+    };
+
+    const payload = {
+      model: 'auto',
+      stream: false,
+      search: false,
+      tool_choice: 'required',
+      max_tokens: 5,
+      tools: [
+        {
+          type: 'function',
+          function: {
+            name: 'write_file',
+            description: 'Write a file',
+            parameters: {
+              type: 'object',
+              properties: { path: { type: 'string' }, content: { type: 'string' } },
+              required: ['path', 'content'],
+            },
+          },
+        },
+      ],
+      messages: [{ role: 'user', content: 'write the file' }],
+    };
+
+    const res = await testApp.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }, mockEnv);
+
+    expect(res.status).toBe(200);
+    const data: { choices: Array<{ finish_reason: string; message: { content?: string | null } }> } = await res.json();
+    // One upstream generation: the cap makes every retry truncate identically.
+    expect(callCount).toBe(1);
+    expect(data.choices[0].finish_reason).toBe('length');
   });
 
   it('does NOT retry a plain reply when tool_choice is auto', async () => {
