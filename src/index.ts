@@ -1903,13 +1903,22 @@ export function createApp(options?: AppOptions) {
           throw err;
         }
         // The anonymous upstream signals an unusable model by answering
-        // prepare with HTTP 200 but no conduit_token. Every device hits the
-        // same business-level rejection (it is a property of the model, not
-        // the device), so this is the caller's fault: surface 400, not 500.
+        // prepare with HTTP 200 but no conduit_token. That is not always a
+        // property of the model: under concurrency the same pooled device is
+        // shared by in-flight requests, and a device that just served a
+        // prepare can transiently answer with an empty token even for a valid
+        // model (#75). Treat it as this attempt's failure and rotate to the
+        // next device (LRU) within the existing MAX_ATTEMPTS budget; only
+        // report "model does not exist" when every attempt has failed. A
+        // non-ok status ("error") is a genuine upstream failure and still
+        // surfaces as 500 immediately.
         if (/empty conduit_token \(status="ok"\)/.test(msg)) {
           err = new StatusError('prepare', 400, msg);
           Object.assign(err, { model });
           lastError = err;
+          if (attempt < MAX_ATTEMPTS - 1) {
+            continue;
+          }
           throw err;
         }
         throw err;
