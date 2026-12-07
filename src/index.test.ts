@@ -2552,6 +2552,17 @@ describe('parallel_tool_calls:false', () => {
     expect(data.choices[0].message.tool_calls).toHaveLength(3);
   });
 
+  // Guards null-as-absent parity: clients that serialise an unset optional
+  // boolean as JSON null must not be rejected while every other optional flag
+  // (stream/search/stream_options/logprobs/...) treats null as omitted.
+  it('treats a null parallel_tool_calls as absent and returns every tool call', async () => {
+    const { app, mockEnv } = makeApp();
+    const res = await post(app, mockEnv, { parallel_tool_calls: null });
+    expect(res.status).toBe(200);
+    const data: any = await res.json();
+    expect(data.choices[0].message.tool_calls).toHaveLength(3);
+  });
+
   it('streams exactly one tool_calls delta with index 0', async () => {
     const { app, mockEnv } = makeApp();
     const res = await post(app, mockEnv, { parallel_tool_calls: false, stream: true });

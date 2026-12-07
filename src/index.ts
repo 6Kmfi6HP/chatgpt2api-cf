@@ -1487,8 +1487,14 @@ export function createApp(options?: AppOptions) {
 
     // parallel_tool_calls is a boolean gate on how many tool calls the caller
     // can execute. A truthy string would be silently read as "parallel", so a
-    // non-boolean value is a client bug worth surfacing.
-    if (req.parallel_tool_calls !== undefined && typeof req.parallel_tool_calls !== 'boolean') {
+    // non-boolean value is a client bug worth surfacing. `null` is treated as
+    // absent, matching every other optional flag (stream/search/stream_options/
+    // logprobs/...), since some clients serialise an unset flag as null.
+    if (
+      req.parallel_tool_calls !== undefined &&
+      req.parallel_tool_calls !== null &&
+      typeof req.parallel_tool_calls !== 'boolean'
+    ) {
       return c.json(
         {
           error: {
