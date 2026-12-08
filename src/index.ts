@@ -1735,7 +1735,16 @@ export function createApp(options?: AppOptions) {
       // `developer` is accepted at runtime as a system alias; the wire type
       // keeps only OpenAI's classic roles, so widen the check locally.
       const role = (m as { role?: string }).role;
-      return role === 'system' || role === 'developer';
+      // Only a frame that actually carries text is a deliberate instruction.
+      // An empty/absent system or developer frame used to satisfy this check
+      // and bypass the empty-prompt guard, so the degenerate-history fallback
+      // answered a greeting with `usage.prompt_tokens: 0` — the same
+      // "answer to nothing" data loss rejected for user/assistant-only
+      // histories. Images are counted separately via `imageRefs`.
+      return (
+        (role === 'system' || role === 'developer') &&
+        extractMessageText(m.content).trim() !== ''
+      );
     });
     if (!hasUserText && imageRefs.length === 0 && !hasToolResult && !hasInstructionFrame) {
       return c.json(
