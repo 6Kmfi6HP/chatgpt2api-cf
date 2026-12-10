@@ -3811,6 +3811,64 @@ describe('malformed messages[].tool_calls on the HTTP path', () => {
     const res = await post({ messages: historyWith(toolCalls) });
     expect(res.status).toBe(200);
   });
+
+  // Guard [audit:tool-calls-non-assistant-role]: `tool_calls` is only valid on a
+  // role "assistant" frame. `buildUpstreamMessages` serialises it only in the
+  // assistant branch, so on a user/system/developer/tool frame it is silently
+  // dropped while the request is still answered 200 — the same invisible history
+  // corruption the shape checks above reject, one level up. A client that
+  // mislabels the frame loses its call and an agent loop records a false result.
+  it.each([
+    {
+      label: 'user',
+      messages: [{ role: 'user', content: 'Look up ALPHA.', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'lookup', arguments: '{}' } }] }],
+      path: 'messages[0].tool_calls',
+    },
+    {
+      label: 'system',
+      messages: [{ role: 'system', content: 'Be brief.', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'lookup', arguments: '{}' } }] }, { role: 'user', content: 'hi' }],
+      path: 'messages[0].tool_calls',
+    },
+    {
+      label: 'developer',
+      messages: [{ role: 'developer', content: 'Be brief.', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'lookup', arguments: '{}' } }] }, { role: 'user', content: 'hi' }],
+      path: 'messages[0].tool_calls',
+    },
+    {
+      label: 'tool',
+      messages: [
+        { role: 'user', content: 'q' },
+        { role: 'assistant', content: null, tool_calls: [{ id: 'c9', type: 'function', function: { name: 'lookup', arguments: '{}' } }] },
+        { role: 'tool', tool_call_id: 'c9', content: 'ok', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'lookup', arguments: '{}' } }] },
+      ],
+      path: 'messages[2].tool_calls',
+    },
+  ])('returns 400 for tool_calls on a $label frame', async ({ messages, path }) => {
+    const res = await post({ messages });
+    expect(res.status).toBe(400);
+    const data: { error: { type: string; param: string; message: string } } = await res.json();
+    expect(data.error.type).toBe('invalid_request_error');
+    expect(data.error.param).toBe('messages');
+    expect(data.error.message).toContain(path);
+    // Rejected before any upstream work: no device, no prepare, no conversation.
+    expect(client.prepareCalls).toHaveLength(0);
+    expect(client.conversationCalls).toHaveLength(0);
+  });
+
+  it('returns a JSON 400 (not SSE) for tool_calls on a user frame in a streaming request', async () => {
+    const res = await post({
+      stream: true,
+      messages: [{ role: 'user', content: 'Look up ALPHA.', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'lookup', arguments: '{}' } }] }],
+    });
+    expect(res.status).toBe(400);
+    expect(res.headers.get('content-type') || '').toContain('application/json');
+    expect(client.conversationCalls).toHaveLength(0);
+  });
+
+  it('still accepts an empty tool_calls array on a non-assistant frame', async () => {
+    const res = await post({ messages: [{ role: 'user', content: 'hi', tool_calls: [] }] });
+    expect(res.status).toBe(200);
+  });
 });
 
 // Guards [audit:unanswered-tool-call]: an assistant tool call that no

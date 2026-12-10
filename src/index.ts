@@ -198,6 +198,16 @@ export function messageShapeError(messages: unknown[]): string | null {
     if (!Object.prototype.hasOwnProperty.call(KNOWN_MESSAGE_ROLES, role)) {
       return `${path}.role "${role}" is not a valid role; expected one of "system", "developer", "user", "assistant", or "tool"`;
     }
+    // `tool_calls` only has a wire meaning on an assistant turn: `buildUpstreamMessages`
+    // serialises it in the `assistant` branch and ignores it on every other role.
+    // A call carried by a user/system/developer/tool frame was therefore dropped
+    // while the request was still answered 200 — the same silent history
+    // corruption `toolCallsShapeError` rejects for a malformed shape, one level
+    // up: the caller's call vanishes and an agent loop records a false result.
+    // An empty array carries no call and stays accepted.
+    if (role !== 'assistant' && Array.isArray(toolCalls) && toolCalls.length > 0) {
+      return `${path}.tool_calls is only valid on a role "assistant" message; a call on a "${role}" frame is dropped and the model never sees it`;
+    }
     const toolCallsError = toolCallsShapeError(toolCalls, path);
     if (toolCallsError) {
       return toolCallsError;
