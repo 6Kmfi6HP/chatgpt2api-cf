@@ -3061,6 +3061,40 @@ describe('unsupported input content parts and empty message content', () => {
     expect(toolLoop.status).toBe(200);
   });
 
+  // Guard [audit:empty-instruction-frame-answered]: a system/developer frame
+  // only counts as a deliberate instruction when it actually carries text. An
+  // empty or absent one (content "", content [], or no content) used to satisfy
+  // `hasInstructionFrame` and bypass the empty-prompt guard, so the
+  // degenerate-history fallback answered a greeting with usage.prompt_tokens 0
+  // — the exact "answer to nothing" data loss this handler rejects for
+  // user/assistant-only histories. A system frame WITH text still opens the
+  // conversation (covered by the test above).
+  it.each([
+    { name: 'empty-string system', messages: [{ role: 'system', content: '' }] },
+    { name: 'empty-array system', messages: [{ role: 'system', content: [] }] },
+    { name: 'contentless system', messages: [{ role: 'system' }] },
+    { name: 'empty-string developer', messages: [{ role: 'developer', content: '' }] },
+  ])('rejects a $name frame with 400 instead of answering an empty prompt', async ({ messages }) => {
+    const res = await post({ messages });
+    expect(res.status).toBe(400);
+    const data: { error: { type: string; param: string; message: string } } = await res.json();
+    expect(data.error.type).toBe('invalid_request_error');
+    expect(data.error.param).toBe('messages');
+    expect(data.error.message).toContain('nothing to answer');
+    expect(client.prepareCalls).toHaveLength(0);
+    expect(client.conversationCalls).toHaveLength(0);
+  });
+
+  it('rejects an empty system frame on a streaming request before opening SSE', async () => {
+    const res = await post({
+      stream: true,
+      messages: [{ role: 'system', content: '' }],
+    });
+    expect(res.status).toBe(400);
+    expect(res.headers.get('content-type') || '').toContain('application/json');
+    expect(client.conversationCalls).toHaveLength(0);
+  });
+
   // A vision request legitimately carries an image and no prompt text: an
   // empty prompt must only be rejected when there is no attachment either.
   it('accepts an image-only message with no text', async () => {
