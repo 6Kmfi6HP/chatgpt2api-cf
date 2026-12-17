@@ -5,7 +5,9 @@
     "dev": "wrangler dev",
     "deploy": "wrangler deploy --minify",
     "cf-typegen": "wrangler types --env-interface CloudflareBindings",
-    "test": "vitest run"
+    "test": "vitest run",
+    "smoke": "node scripts/smoke.mjs",
+    "loop:gc": "node scripts/loop-gc.mjs"
   },
   "dependencies": {
     "eventsource-parser": "^4.1.0",

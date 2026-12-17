@@ -85,7 +85,7 @@
 
 - [ ] **Cron Trigger 定时冒烟探针**：低频探测 `/v1/models`、普通对话、联网引用、Tool Calling、看图 5 条黄金链路，异常时推送 Webhook 告警。
 - [ ] **结构化指标**：接入 Workers Logs / Analytics Engine，追踪 TTFT、模型分布、设备轮换率、`-mini` 降级率与工具违约重试率。
-- [ ] **发布后实网回归脚本**：提供 `pnpm run smoke -- <worker-url>` 一键校验线上部署健康度。
+- [x] **发布后实网回归脚本**：提供 `pnpm run smoke -- --base <worker-url>`（`scripts/smoke.mjs`）一键校验线上/本地部署健康度，并配套 `pnpm run loop:gc`（`scripts/loop-gc.mjs`）自动回收超期自动化 worktree 与残留进程。
 
 ---
 
