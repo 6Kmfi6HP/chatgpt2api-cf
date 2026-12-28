@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Test, Typecheck & Bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.22.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Unit tests
+        run: pnpm test
+
+      - name: Typecheck
+        run: pnpm exec tsc --noEmit
+
+      - name: Wrangler dry-run build & bundle size report
+        run: |
+          set -euo pipefail
+          pnpm exec wrangler deploy --minify --dry-run 2>&1 | tee /tmp/wrangler-dry-run.log
+          size_line=$(grep -E 'Total Upload:' /tmp/wrangler-dry-run.log | tail -n1 || true)
+          if [ -z "$size_line" ]; then
+            echo "::error::Could not parse bundle size from wrangler dry-run output"
+            exit 1
+          fi
+          kib=$(printf '%s\n' "$size_line" | sed -E 's/.*Total Upload: ([0-9.]+) KiB.*/\1/')
+          gzip_kib=$(printf '%s\n' "$size_line" | sed -E 's/.*gzip: ([0-9.]+) KiB.*/\1/')
+          budget_kib=120
+          {
+            echo "### Bundle size"
+            echo ""
+            echo "| Metric | Value | Budget |"
+            echo "| --- | --- | --- |"
+            echo "| Upload | ${kib} KiB | ${budget_kib} KiB |"
+            echo "| Gzip | ${gzip_kib} KiB | - |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Bundle size: ${kib} KiB (gzip ${gzip_kib} KiB), budget ${budget_kib} KiB"
+          if ! awk -v k="$kib" -v b="$budget_kib" 'BEGIN { exit !(k <= b) }'; then
+            echo "::error::Bundle size ${kib} KiB exceeds budget of ${budget_kib} KiB"
+            exit 1
+          fi
