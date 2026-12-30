@@ -13,8 +13,8 @@
   <img src="https://img.shields.io/badge/Runtime-Cloudflare%20Workers-orange?logo=cloudflare" alt="Cloudflare Workers" />
   <img src="https://img.shields.io/badge/Framework-Hono-E36002?logo=hono" alt="Hono" />
   <img src="https://img.shields.io/badge/TypeScript-Strict-blue?logo=typescript" alt="TypeScript" />
-  <img src="https://img.shields.io/badge/Tests-258%20Passing-brightgreen" alt="Tests" />
-  <img src="https://img.shields.io/badge/Bundle%20Size-~44%20KiB-success" alt="Bundle Size" />
+  <img src="https://img.shields.io/badge/Tests-668%20Passing-brightgreen" alt="Tests" />
+  <img src="https://img.shields.io/badge/Bundle%20Size-~99%20KiB-success" alt="Bundle Size" />
   <img src="https://img.shields.io/badge/License-MIT-lightgrey" alt="License" />
 </p>
 
@@ -28,7 +28,7 @@
 
 ## 🌟 核心特性
 
-- **⚡️ 纯粹的 Serverless 边缘运行**：完全跑在 Cloudflare Workers 上，冷启动仅约 5~10ms，打包体积仅 ~44 KiB，免去一切常驻服务器/VPS 维护成本。
+- **⚡️ 纯粹的 Serverless 边缘运行**：完全跑在 Cloudflare Workers 上，冷启动仅约 5~10ms，打包体积约 99 KiB（gzip 约 34 KiB），低于 120 KiB 的 CI 预算，免去一切常驻服务器/VPS 维护成本。
 - **🔄 Cloudflare KV 设备池与平滑轮换**：在 KV 中维护受控容量的设备身份池，辅以 Worker 内存 L1 高速缓存；日常请求在健康设备间按 LRU / Round-Robin 均摊流量。
 - **🛡 429 限流自动冷却与就地重试**：精准捕获 429 / 403 / 401 状态，自动遵循 `Retry-After` 退避；淘汰被限流的凭据，自动生成新 UUID 补齐，单次请求内最多自动重试 3 次，客户端完全无感知。
 - **✂️ 快照差分与 PUA 引用清洗**：
@@ -165,6 +165,7 @@ Worker 的**出口位置**（OpenAI 看到的 IP 地区）由 `wrangler.jsonc` �
 | `API_KEYS` | `""` | 允许访问的 API Key 列表（逗号分隔）。留空则为**公开模式**，无需鉴权。 |
 | ~~`MODELS`~~ | — | **已移除。** 模型列表不再可手工配置，也无映射逻辑：`GET /v1/models` 实时拉取匿名上游目录（KV 缓存 1 小时，失败回退 `auto`），请求模型 slug 原样透传。 |
 | `DEVICE_POOL_SIZE` | `"3"` | 维护在 Cloudflare KV 内部的设备身份池严格容量上限。 |
+| `DEVICE_MAX_USES` | `"10"` | 单设备请求上限。设备完成该次数的请求后，会在下次选取前被淘汰并替换为新的 UUID（`GET /health` 返回当前生效值）。 |
 
 ---
 
@@ -202,6 +203,9 @@ curl -X POST https://<your-worker>.workers.dev/v1/chat/completions \
 - 不带 `stream_options.include_usage` 时，任何分片都不会携带 `usage`。
 - token 数为近似值（启发式估算：中日韩文字按每字约 1.5 计，其余字符按每 4 字符约 1 计），任何非空文本至少记 1。
 - 等待上游较久时，网关会发送 SSE `: ping` 注释行以保活连接。
+- 在 `data: [DONE]` 之前会额外发送一条 `: meta` SSE 注释帧，携带本轮可观测元数据，例如
+  `: meta {"upstream_model":"gpt-6","used_web_search":false,"search_sources":0,"model_degraded":false}`。
+  SSE 解析器会忽略注释帧，标准客户端不受影响。
 - `stream`、`stream_options.include_usage`、`search` 必须是**真正的布尔值**。非布尔取值
   （`"false"`、`0`、`{}` 等）会返回 `400 invalid_request_error` 并指明字段名，不再按真值语义
   静默转换 —— 旧行为会让 `"stream": "false"` 返回 SSE 流、让 `include_usage: "false"` 仍然发用量帧。
@@ -296,7 +300,7 @@ response = client.chat.completions.create(
 - Worker 取不到的图片 URL 属于调用方的错误：整个请求返回 HTTP 400 `invalid_request_error`，消息里给出
   该 URL 与原因（`Failed to fetch image <url>: HTTP 404`、`... : Network connection lost.`、
   `... did not return an image`）。这类失败不再是 500：DNS 解析失败与连接被拒曾以 `api_error` 出现，
-  客户端会把它当作网关故障重试。拒绝发生在上游调用之前，不消耗设备配额。
+  客户端会把它当作网关故障重试。请求会在图片上传与上游对话之前被拒绝，畸形或不可达的图片不会被转发。
 
 ### 4. 工具调用（Function Calling）
 
@@ -343,6 +347,14 @@ print(response.choices[0].message.content)  # "John Hartman 在 HQ-North 的 7 �
 ```
 
 流式模式会输出 `delta.tool_calls` 帧与 `finish_reason: "tool_calls"`。
+
+assistant 消息可以同时携带文本与 `tool_calls`（“Handing this to the tool. …”加调用），符合
+OpenAI 规范。这段文本会原样随调用一起重放给上游，因为它是模型必须看到的历史：此前只发送调用
+载荷会让模型在后续轮次否认自己说过的话（对刚写出的暗号回答 "NONE"），且 200 响应掩盖了丢失。
+
+包裹在代码围栏中的工具调用在流式与非流式下都会被识别，无论围栏是 ` ```json ` 还是裸
+` ``` `（无语言标签）。带其它标签的围栏（` ```python `、` ```js ` 等）按普通内容处理并直接流式
+输出、不扣留。这保证流式检测器与非流式解析器保持一致（后者一直接受这两种围栏）。
 
 旧版的 `functions` / `function_call` 字段**不受支持**：网关只把 `tools` 编译进上游协议，
 因此携带非空 `functions` 的请求（无论 `function_call` 缺省、为 `"auto"`，还是点名某个函数）
@@ -403,6 +415,24 @@ print(response.choices[0].message.content)  # "John Hartman 在 HQ-North 的 7 �
 200 当成已完成的轮次，记录一个假答案并永远不再执行该工具。没有 `id` 的简写形式不在追踪范围内，
 因为它的结果本来就无法匹配。
 
+`tool_calls` 只能出现在 `assistant` 消息上：其它 role 携带非空 `tool_calls` 数组会返回
+HTTP 400 `invalid_request_error`（`param: "messages"`），不再被静默丢弃后照常回 200；空的
+`tool_calls: []` 仍然放行。畸形的 `tool_calls` 条目同样拒绝（非数组、条目非对象、`type` 不是
+`"function"`、`id` 为空字符串、缺少函数名、`arguments` 不是字符串），否则上游 wire 层会丢弃
+或匿名化客户端以为已经发出的调用。
+
+`role: "tool"` 消息必须携带 `content`。缺失或为 `null` 时返回 400 `invalid_request_error`
+（`param: "messages"`）；显式空字符串或内容片段数组仍视为合法的空工具结果。
+
+请求必须包含至少一项真实负载：用户文本、图片附件、工具结果，或文本非空的 `system`/`developer`
+帧。空或缺失的 system/developer 帧不再计入，只有 assistant 历史的消息会返回 400
+`invalid_request_error`，而不是被当成空问题回一句寒暄。
+
+采样与控制参数在两条路径上都会在上游调用前校验：`max_tokens` / `max_completion_tokens` 必须是
+正整数，`stop` 必须是字符串或最多 4 个字符串的数组，`stream` / `search` /
+`stream_options.include_usage` 必须是真正的布尔值（或 `null`/缺省），`stream_options` 必须是对象。
+非法取值返回点名该字段的 400 `invalid_request_error`，不再静默忽略或强制转换。
+
 每条消息的形态都会在发起任何上游请求之前校验，畸形请求体不会再流到 DTO 构造层（那里会读取
 `message.role` 并遍历 `content`）。消息不是对象、`role` 不是字符串、或 `content` 既不是字符串、
 也不是内容片段数组、也不是 `null`，一律返回 HTTP 400 `invalid_request_error`（`param: "messages"`）
@@ -430,14 +460,40 @@ HTTP 400 `invalid_request_error`，并指出非法 role 与其下标。过去未
 因此 `Key details:` 在流式与非流式中都会保留末尾冒号；行首的 `::` 仍会被暂扣，直到它补全成
 围栏或在 flush 时被丢弃。
 
+### 7. 可观测响应头与 SSE 元数据
+
+`POST /v1/chat/completions` 的响应会附带诊断响应头（同时通过 CORS `Access-Control-Expose-Headers`
+暴露给浏览器客户端）：
+
+| 响应头 | 含义 |
+|---|---|
+| `x-device-id` | 本轮使用的设备标识；非流式工具重试切换了新设备时为 `rotated`。 |
+| `x-device-use-count` | 所选设备包含本轮在内的使用计数。 |
+| `x-device-max-uses` | 由 `DEVICE_MAX_USES` 解析出的当前单设备上限。 |
+| `x-search-enabled` | 本轮是否启用上游联网搜索。 |
+| `x-search-prompt-injected` | 是否注入了搜索提示词。 |
+| `x-upstream-model` | 上游回报的实际模型 slug（非流式；未回报时为 `unknown`）。 |
+| `x-used-web-search` | 模型本轮是否实际执行了上游联网搜索（非流式）。 |
+| `x-search-sources-count` | 本轮使用的联网搜索来源数量（非流式）。 |
+| `x-model-degraded` | 上游是否回退到了降级/mini 模型（非流式）。 |
+
+流式响应在 HTTP 响应头中携带设备与搜索相关字段，并在 `data: [DONE]` 之前以 `: meta` SSE 注释帧
+报告本轮信号：
+
+```text
+: meta {"upstream_model":"gpt-6","used_web_search":false,"search_sources":0,"model_degraded":false}
+```
+
+SSE 解析器会忽略注释帧，因此现有客户端不受影响。
+
 ---
 
 ## 🧪 自动化测试与质量检验
 
-本项目包含完整的单元测试与端到端测试套件，涵盖协议转换、引用清洗、三阶段状态机、KV 轮换淘汰与流式差分：
+本项目包含完整的单元测试与端到端测试套件（共 **668 项**），涵盖协议转换、引用清洗、三阶段状态机、KV 轮换淘汰与流式差分。CI 会在每个 PR 与 `main` 上执行同一套测试、`tsc --noEmit` 以及 `wrangler deploy --minify --dry-run` 的打包体积预算检查（120 KiB）：
 
 ```bash
-# 运行全部 445 项测试用例 (基于 Vitest)
+# 运行全部 668 项测试用例 (基于 Vitest)
 pnpm test
 
 # 严格 TypeScript 类型检查

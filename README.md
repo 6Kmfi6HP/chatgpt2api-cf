@@ -13,8 +13,8 @@
   <img src="https://img.shields.io/badge/Runtime-Cloudflare%20Workers-orange?logo=cloudflare" alt="Cloudflare Workers" />
   <img src="https://img.shields.io/badge/Framework-Hono-E36002?logo=hono" alt="Hono" />
   <img src="https://img.shields.io/badge/TypeScript-Strict-blue?logo=typescript" alt="TypeScript" />
-  <img src="https://img.shields.io/badge/Tests-258%20Passing-brightgreen" alt="Tests" />
-  <img src="https://img.shields.io/badge/Bundle%20Size-~44%20KiB-success" alt="Bundle Size" />
+  <img src="https://img.shields.io/badge/Tests-668%20Passing-brightgreen" alt="Tests" />
+  <img src="https://img.shields.io/badge/Bundle%20Size-~99%20KiB-success" alt="Bundle Size" />
   <img src="https://img.shields.io/badge/License-MIT-lightgrey" alt="License" />
 </p>
 
@@ -28,7 +28,7 @@
 
 ## 🌟 Key Highlights
 
-- **⚡️ 100% Serverless & Ultra-Fast**: Runs on Cloudflare Workers with ~5-10ms cold boot and zero server maintenance. Bundles to just ~44 KiB.
+- **⚡️ 100% Serverless & Ultra-Fast**: Runs on Cloudflare Workers with ~5-10ms cold boot and zero server maintenance. Bundles to about 99 KiB (~34 KiB gzip), under the 120 KiB CI budget.
 - **🔄 Cloudflare KV Device Pool & Round-Robin**: Manages a bounded pool of device identities in KV with L1 memory caching and round-robin load distribution.
 - **🛡 Automated 429 Cooldown & In-Flight Retry**: Catches 429/403/401 errors, evicts burned credentials, provisions fresh UUIDs, and retries up to 3 times before returning to the client.
 - **✂️ Snapshot Diffing & PUA Citation Cleaning**:
@@ -165,6 +165,7 @@ Environment variables can be set in `wrangler.jsonc` or as Cloudflare Worker Sec
 | `API_KEYS` | `""` | Comma-separated list of allowed API keys. If empty, the proxy is public. |
 | ~~`MODELS`~~ | — | **Removed.** Models are no longer configurable or mappable: `GET /v1/models` fetches the live anonymous catalog (KV-cached 1h, fallback `auto`) and every requested slug is passed through verbatim. |
 | `DEVICE_POOL_SIZE` | `"3"` | Bounded pool capacity of device identities maintained in KV. |
+| `DEVICE_MAX_USES` | `"10"` | Per-device request limit. A device that has served this many turns is evicted and replaced with a fresh UUID before the next selection (`GET /health` reports the effective value). |
 
 ---
 
@@ -202,6 +203,9 @@ Notes on the SSE stream (usage is delivered exactly as the OpenAI spec prescribe
 - Without `stream_options.include_usage`, no chunk carries `usage` at all.
 - Token counts are approximate (CJK-aware chars/4 heuristic), floored at 1 for any non-empty text.
 - During long upstream waits the gateway emits SSE `: ping` comment lines to keep the connection alive.
+- Immediately before `data: [DONE]` the stream emits one `: meta` SSE comment carrying turn
+  observability metadata, e.g. `: meta {"upstream_model":"gpt-6","used_web_search":false,"search_sources":0,"model_degraded":false}`.
+  Comments are ignored by SSE parsers, so standard clients see no change.
 - `stream`, `stream_options.include_usage` and `search` must be **real booleans**. A non-boolean value
   (`"false"`, `0`, `{}`, …) returns `400 invalid_request_error` naming the field, instead of being read
   as truthiness — which used to answer `"stream": "false"` with an SSE stream and emit usage for
@@ -300,7 +304,8 @@ Notes:
   HTTP 400 `invalid_request_error` with a message naming the URL and the reason
   (`Failed to fetch image <url>: HTTP 404`, `... : Network connection lost.`, `... did not return an image`).
   This is never a 500: DNS failures and refused connections used to surface as `api_error`, which clients
-  retry as a gateway fault. The rejection happens before any upstream work, so no device quota is spent.
+  retry as a gateway fault. The request is rejected before the image upload and the upstream conversation,
+  so a malformed or unreachable image is never forwarded.
 
 ### 4. Tool Calling (Function Calling)
 
@@ -427,6 +432,28 @@ could not have made ("I'm checking ticket TCK-77 for its latest status.") with `
 finished turn: it records a false answer and never runs the tool. Calls without an `id` (the
 tolerated shorthand form) are not tracked, because nothing could answer them.
 
+`tool_calls` is only valid on an `assistant` message. A non-empty `tool_calls` array on any
+other role returns HTTP 400 `invalid_request_error` (`param: "messages"`) instead of being
+silently dropped while the request answers 200; an empty `tool_calls: []` stays accepted.
+Malformed `tool_calls` entries are rejected too (non-array value, non-object entry, `type`
+other than `"function"`, empty `id`, missing function name, or non-string `arguments`), because
+the upstream wire layer would otherwise drop or anonymise a call the client believed it sent.
+
+A `role: "tool"` message must carry `content`. Missing or `null` content is rejected with 400
+`invalid_request_error` (`param: "messages"`); an explicit empty string or content-parts array
+is still accepted as an empty tool result.
+
+A request must contain at least one real payload: user text, an image attachment, a tool result,
+or a `system`/`developer` frame with non-empty text. An empty or absent system/developer frame no
+longer counts, and an assistant-only history is rejected with 400 `invalid_request_error`
+instead of being answered with an empty-prompt greeting.
+
+Sampling and control parameters are validated before any upstream call on both paths:
+`max_tokens` / `max_completion_tokens` must be positive integers, `stop` must be a string or
+an array of at most 4 strings, `stream` / `search` / `stream_options.include_usage` must be real
+booleans (or `null`/absent), and `stream_options` must be an object. A malformed value returns
+400 `invalid_request_error` naming the field instead of being silently ignored or coerced.
+
 Malformed entries are validated before any upstream work, so a bad request body never reaches the
 DTO builders (which read `message.role` and iterate `content`). A non-object message, a non-string
 `role`, or a `content` that is neither a string, an array of content parts, nor `null` returns
@@ -458,11 +485,37 @@ grow into a bare genui fence (`^:::`), so `Key details:` ends with its colon in 
 non-stream responses; a line-initial `::` is still withheld until it either completes a fence or is
 dropped at flush.
 
+### 7. Observability Headers & SSE Metadata
+
+Responses from `POST /v1/chat/completions` carry diagnostic headers (also exposed to browser
+clients through CORS `Access-Control-Expose-Headers`):
+
+| Header | Meaning |
+|---|---|
+| `x-device-id` | Device identity used for the turn, or `rotated` after a non-stream tool retry moved to a fresh device. |
+| `x-device-use-count` | The selected device's use count, including this request. |
+| `x-device-max-uses` | Effective per-device limit resolved from `DEVICE_MAX_USES`. |
+| `x-search-enabled` | Whether upstream web search was enabled for the turn. |
+| `x-search-prompt-injected` | Whether the search-prompt instruction was injected. |
+| `x-upstream-model` | Model slug reported by upstream (non-stream; `unknown` if not reported). |
+| `x-used-web-search` | Whether the model actually ran upstream web search (non-stream). |
+| `x-search-sources-count` | Number of web search sources used (non-stream). |
+| `x-model-degraded` | Whether upstream fell back to a degraded/mini model (non-stream). |
+
+Streaming responses send the device and search headers on the HTTP response and report the
+turn-level signals in the `: meta` SSE comment right before `data: [DONE]`:
+
+```text
+: meta {"upstream_model":"gpt-6","used_web_search":false,"search_sources":0,"model_degraded":false}
+```
+
+SSE comments are ignored by spec-compliant parsers, so existing clients are unaffected.
+
 ---
 
 ## 🧪 Testing
 
-The test suite contains **468 tests** covering citations, translations, client protocol, device pooling, SSE streaming, and Hono routing:
+The test suite contains **668 tests** covering citations, translations, client protocol, device pooling, SSE streaming, and Hono routing. CI runs the same suite, `tsc --noEmit`, and a `wrangler deploy --minify --dry-run` bundle-budget check (120 KiB) on every PR and on `main`:
 
 ```bash
 # Run Vitest test suite
