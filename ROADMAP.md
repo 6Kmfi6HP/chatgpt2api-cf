@@ -24,7 +24,7 @@
 **目标**：建立自动化质量门禁，消除文档与仓库漂移。
 
 - [x] **GitHub Actions CI**：PR 与主干自动执行 `pnpm test`、`tsc --noEmit` 与 `wrangler deploy --dry-run`（监控打包体积）。
-- [ ] **文档对齐**：同步 `README.md` 与 `README_zh.md`（更新至 668 项测试，补全 `DEVICE_MAX_USES`、`x-*` 响应头、SSE `: meta` 及最新 400 校验契约）。
+- [x] **文档对齐**：同步 `README.md` 与 `README_zh.md`（更新至 668 项测试，补全 `DEVICE_MAX_USES`、`x-*` 响应头、SSE `: meta` 及最新 400 校验契约）。
 - [ ] **配置与分支卫生**：将部署用 `wrangler.jsonc` 中的个人 KV ID 模板化（避免误提交），清理已合入的历史 `fix/audit-*` 分支。
 
 **验收**：CI 全绿带体积报告；双语文档与代码行为一致。
